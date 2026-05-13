@@ -1,0 +1,761 @@
+# =============================================================
+#  AR Statement Automated Portal — Vienovo Philippines, Inc.
+#  DATA ENGINEERING UPGRADE v2.0  (GMAIL/APP PWD rows removed)
+#  Uses env vars SMTP_USER / SMTP_PASS only
+#  Launch: shiny::runApp()
+# =============================================================
+
+library(shiny)
+library(bslib)
+library(shinyjs)
+library(dplyr)
+
+for (pkg in c("stringi", "DBI", "odbc", "pool", "cachem")) {
+    if (!requireNamespace(pkg, quietly = TRUE))
+        try(install.packages(pkg, repos = "https://cloud.r-project.org"), silent = TRUE)
+}
+library(stringi)
+library(DBI)
+library(odbc)
+library(pool)
+library(cachem)
+
+# ── Config ────────────────────────────────────────────────────
+DB_SERVER    <- Sys.getenv("ARBL_DB_SERVER",   unset = "analytics.vienovo.ph,4444")
+DB_NAME      <- Sys.getenv("ARBL_DB_NAME",     unset = "Vienovo_Live")
+DB_USER      <- Sys.getenv("ARBL_DB_USER",     unset = "emann")
+DB_PASSWORD  <- Sys.getenv("ARBL_DB_PASSWORD", unset = "sdkl323jlskdjlfsliei00sdklekkwel39")
+SMTP_USER    <- Sys.getenv("SMTP_USER", "")
+SMTP_PASS    <- Sys.getenv("SMTP_PASS", "")
+SMTP_FROM    <- Sys.getenv("SMTP_FROM", "AR Collection <collection@vienovo.ph>")
+CACHE_TTL    <- as.integer(Sys.getenv("ARBL_CACHE_TTL",  "900"))
+DB_POOL_MIN  <- as.integer(Sys.getenv("ARBL_POOL_MIN",   "1"))
+DB_POOL_MAX  <- as.integer(Sys.getenv("ARBL_POOL_MAX",   "5"))
+
+# ── Helpers ───────────────────────────────────────────────────
+`%||%` <- function(a, b) if (!is.null(a) && length(a) > 0 && nzchar(a[1])) a else b
+php    <- function(x) formatC(as.numeric(x), format = "f", digits = 2, big.mark = ",")
+.log   <- function(...) message(format(Sys.time(), "[%Y-%m-%d %H:%M:%S]"),
+                                " AR-PORTAL | ", ...)
+
+best_driver <- function() {
+    avail <- tryCatch(odbc::odbcListDrivers()$name, error = function(e) character(0))
+    for (d in c("ODBC Driver 18 for SQL Server",
+                "ODBC Driver 17 for SQL Server",
+                "ODBC Driver 13 for SQL Server",
+                "SQL Server")) if (d %in% avail) return(d)
+    "SQL Server"
+}
+
+.clean_str <- function(x) {
+    if (length(x) == 0) return(character(0))
+    x <- as.character(x); x[is.na(x)] <- ""
+    suppressWarnings({
+        out <- tryCatch(stringi::stri_encode(x, "UTF-8", "UTF-8"), error = function(e) x)
+        bad <- !stringi::stri_enc_isutf8(out)
+        if (any(bad, na.rm = TRUE))
+            out[bad] <- stringi::stri_encode(x[bad], "windows-1252", "UTF-8")
+        out <- stringi::stri_replace_all_regex(out, "[\\p{Cc}&&[^\\t\\n\\r]]", "")
+    })
+    Encoding(out) <- "UTF-8"; out[is.na(out)] <- ""; out
+}
+
+# ── DB pool ───────────────────────────────────────────────────
+.make_pool <- function() {
+    tryCatch({
+        pool::dbPool(odbc::odbc(),
+                     Driver  = best_driver(),
+                     Server  = DB_SERVER, Database = DB_NAME,
+                     UID     = DB_USER,   PWD      = DB_PASSWORD,
+                     TrustServerCertificate = "yes",
+                     minSize = DB_POOL_MIN, maxSize = DB_POOL_MAX,
+                     idleTimeout = 600)
+    }, error = function(e) { .log("POOL ERROR: ", conditionMessage(e)); NULL })
+}
+AR_POOL <- .make_pool()
+if (!is.null(AR_POOL)) onStop(function() pool::poolClose(AR_POOL))
+
+# ── ETL ───────────────────────────────────────────────────────
+.extract_ar <- function(p) {
+    if (is.null(p)) return(list(df = data.frame(), error = "No DB pool", elapsed = NA))
+    t0 <- proc.time()
+    tryCatch({
+        df <- pool::dbGetQuery(p, "
+            SELECT i.DocEntry, i.DocNum, i.CardCode, i.CardName, i.NumAtCard,
+                   CONVERT(varchar(10),i.DocDate,23)    AS DocDate,
+                   CONVERT(varchar(10),i.DocDueDate,23) AS DocDueDate,
+                   CAST(i.DocTotal   AS FLOAT) AS DocTotal,
+                   CAST(i.PaidToDate AS FLOAT) AS PaidToDate,
+                   CAST(i.DocTotal - i.PaidToDate AS FLOAT) AS BalanceDue,
+                   DATEDIFF(day, i.DocDueDate, GETDATE()) AS DaysDue,
+                   ISNULL(s.SlpName,'')   AS SlpName,
+                   ISNULL(t.PymntGroup,'') AS Terms,
+                   CAST(ISNULL(c.CreditLine,0) AS FLOAT) AS CreditLine,
+                   ISNULL(c.E_Mail,'')    AS Email
+              FROM dbo.OINV i
+              LEFT JOIN dbo.OSLP s ON i.SlpCode = s.SlpCode
+              LEFT JOIN dbo.OCRD c ON i.CardCode = c.CardCode
+              LEFT JOIN dbo.OCTG t ON c.GroupNum = t.GroupNum
+             WHERE i.CANCELED='N' AND i.DocStatus='O'
+               AND (i.DocTotal - i.PaidToDate) > 0.01
+             ORDER BY i.CardCode, i.DocDate")
+        list(df = df, error = NULL,
+             elapsed = round((proc.time() - t0)[["elapsed"]], 2))
+    }, error = function(e) list(df = data.frame(), error = conditionMessage(e),
+                                elapsed = round((proc.time() - t0)[["elapsed"]], 2)))
+}
+
+.validate_ar <- function(df) {
+    issues <- character(0)
+    if (nrow(df) > 0) {
+        if (any(df$BalanceDue < 0, na.rm = TRUE))
+            issues <- c(issues, "Negative BalanceDue rows found")
+        if (any(is.na(df$CardCode) | !nzchar(trimws(df$CardCode))))
+            issues <- c(issues, "Rows with NULL CardCode")
+    }
+    issues
+}
+
+.transform_ar <- function(df) {
+    if (nrow(df) == 0) return(df)
+    for (col in names(df)[vapply(df, is.character, logical(1))])
+        df[[col]] <- .clean_str(df[[col]])
+    df <- df[!is.na(df$CardCode) & nzchar(trimws(df$CardCode)), , drop = FALSE]
+    df <- df[!is.na(df$BalanceDue) & df$BalanceDue > 0.01, , drop = FALSE]
+    rownames(df) <- NULL
+    df
+}
+
+# ── Cache ─────────────────────────────────────────────────────
+AR_CACHE   <- cachem::cache_mem(max_age = CACHE_TTL)
+CACHE_META <- new.env(parent = emptyenv())
+CACHE_META$loaded_at <- NULL; CACHE_META$row_count <- 0L
+CACHE_META$co_count  <- 0L;   CACHE_META$issues    <- character(0)
+
+.load_ar <- function(force = FALSE) {
+    key <- "ar_full"
+    if (!force && AR_CACHE$exists(key)) return(AR_CACHE$get(key))
+    r  <- .extract_ar(AR_POOL)
+    iss <- .validate_ar(r$df)
+    df <- .transform_ar(r$df)
+    if (nrow(df) > 0 || is.null(r$error)) {
+        AR_CACHE$set(key, df)
+        CACHE_META$loaded_at <- Sys.time()
+        CACHE_META$row_count <- nrow(df)
+        CACHE_META$co_count  <- length(unique(df$CardCode))
+        CACHE_META$issues    <- iss
+    }
+    df
+}
+
+# ── Vectorized aging ─────────────────────────────────────────
+calc_aging <- function(rows) {
+    days   <- rows$DaysDue; bal <- rows$BalanceDue
+    breaks <- c(-Inf, 0, 30, 60, 90, 120, Inf)
+    labels <- c("current","d1","d31","d61","d91","over")
+    sums   <- tapply(bal, cut(days, breaks, labels, right = TRUE), sum, na.rm = TRUE)
+    sums[is.na(sums)] <- 0
+    ag <- as.list(setNames(as.numeric(sums), labels))
+    ag$overdue <- ag$d1 + ag$d31 + ag$d61 + ag$d91 + ag$over
+    ag$total   <- ag$current + ag$overdue
+    ag
+}
+
+# ── Email builders ────────────────────────────────────────────
+.inv_rows_html <- function(rows) {
+    paste(vapply(seq_len(nrow(rows)), function(i) {
+        r  <- rows[i, ]
+        dc <- if (!is.na(r$DaysDue) && r$DaysDue > 0) "#c0392b" else "#2d7a2d"
+        sprintf('<tr>
+  <td style="padding:7px 10px;border-bottom:1px solid #eee;font-size:12px">%s</td>
+  <td style="padding:7px 10px;border-bottom:1px solid #eee;font-size:12px">%s</td>
+  <td style="padding:7px 10px;border-bottom:1px solid #eee;font-size:12px">%s</td>
+  <td style="padding:7px 10px;border-bottom:1px solid #eee;font-size:12px">%s</td>
+  <td style="padding:7px 10px;border-bottom:1px solid #eee;font-size:12px;color:%s;font-weight:600">%s</td>
+  <td style="padding:7px 10px;border-bottom:1px solid #eee;font-size:12px;text-align:right">%s</td>
+  <td style="padding:7px 10px;border-bottom:1px solid #eee;font-size:12px;text-align:right">%s</td>
+  <td style="padding:7px 10px;border-bottom:1px solid #eee;font-size:12px;text-align:right;font-weight:700">%s</td>
+</tr>',
+                r$DocDate, r$DocNum, r$NumAtCard, r$DocDueDate, dc,
+                ifelse(is.na(r$DaysDue), "—", r$DaysDue),
+                php(r$DocTotal), php(r$PaidToDate), php(r$BalanceDue))
+    }, character(1)), collapse = "")
+}
+
+.build_email_inner <- function(e, ag, rows, today_s, note) {
+    inv_html <- .inv_rows_html(rows)
+    sprintf('
+<div style="font-family:Arial,sans-serif;max-width:660px;margin:0 auto;color:#222;">
+  <div style="background:#003e52;padding:18px 24px;border-radius:8px 8px 0 0;">
+    <h1 style="color:#fff;font-size:18px;margin:0;font-weight:800;">Vienovo Philippines, Inc.</h1>
+    <p style="color:rgba(255,255,255,.65);font-size:12px;margin:4px 0 0;">Statement of Account &mdash; %s</p>
+  </div>
+  <div style="border:1px solid #ddd;border-top:none;padding:24px;border-radius:0 0 8px 8px;">
+    <p style="margin:0 0 8px;">Dear <strong>%s</strong>,</p>
+    <p style="margin:0 0 16px;color:#444;font-size:13px;">%s</p>
+    <table style="width:100%%;border-collapse:collapse;margin-bottom:20px;">
+      <tr><td style="padding:6px 0;color:#888;font-size:11px;text-transform:uppercase;">Total Outstanding</td>
+          <td style="text-align:right;font-size:22px;font-weight:900;color:#c0392b;">PHP %s</td></tr>
+      <tr><td style="padding:4px 0;color:#888;font-size:11px;text-transform:uppercase;">Overdue Amount</td>
+          <td style="text-align:right;font-weight:700;color:#c0392b;">PHP %s</td></tr>
+      <tr><td style="padding:4px 0;color:#888;font-size:11px;text-transform:uppercase;">Not Yet Due</td>
+          <td style="text-align:right;font-weight:600;color:#333;">PHP %s</td></tr>
+    </table>
+    <p style="font-size:11px;font-weight:700;color:#003e52;text-transform:uppercase;margin:0 0 8px;">Open Invoices</p>
+    <table style="width:100%%;border-collapse:collapse;">
+      <thead><tr style="background:#003e52;color:#fff;">
+        <th style="padding:8px 10px;text-align:left;font-size:11px;">Inv Date</th>
+        <th style="padding:8px 10px;text-align:left;font-size:11px;">SI No.</th>
+        <th style="padding:8px 10px;text-align:left;font-size:11px;">DR No.</th>
+        <th style="padding:8px 10px;text-align:left;font-size:11px;">Due Date</th>
+        <th style="padding:8px 10px;text-align:left;font-size:11px;">Days OD</th>
+        <th style="padding:8px 10px;text-align:right;font-size:11px;">Debit</th>
+        <th style="padding:8px 10px;text-align:right;font-size:11px;">Credit</th>
+        <th style="padding:8px 10px;text-align:right;font-size:11px;">Balance</th>
+      </tr></thead>
+      <tbody>%s</tbody>
+      <tfoot><tr style="background:#1a1a1a;color:#fff;">
+        <td colspan="7" style="padding:9px 10px;font-weight:800;font-size:12px;">TOTAL BALANCE DUE</td>
+        <td style="padding:9px 10px;text-align:right;font-weight:800;font-size:12px;">PHP %s</td>
+      </tr></tfoot>
+    </table>
+    <p style="margin-top:20px;font-size:13px;color:#333;">For payments, deposit to our bank account and send proof to
+      <a href="mailto:collection@vienovo.ph" style="color:#003e52;">collection@vienovo.ph</a>.</p>
+    <p style="margin-top:8px;font-size:13px;color:#333;">Thank you for your continued business with Vienovo.</p>
+    <hr style="border:none;border-top:1px solid #eee;margin:20px 0;">
+    <p style="font-size:11px;color:#888;margin:0;">
+      <strong style="color:#003e52;">Vienovo Philippines, Inc.</strong> &mdash; AR &amp; Collection Department<br>
+      Tel: +63 2 8 424 3500 &nbsp;|&nbsp; collection@vienovo.ph<br>
+      UPRC 1 Bldg., 2230 Don Chino Roces Ave., Brgy. Bangkal, Makati City
+    </p>
+  </div>
+</div>',
+            today_s, e$CardName, note,
+            php(ag$total), php(ag$overdue), php(ag$current),
+            inv_html, php(ag$total))
+}
+
+# ── CSS ───────────────────────────────────────────────────────
+portal_css <- "
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&display=swap');
+:root{--navy:#002a3a;--navy2:#003e52;--navy3:#004d71;
+      --teal:#00a8cc;--green:#90cc3c;--green2:#7bb52e;
+      --red:#e53935;--bg:#f0f2f5;--paper:#fff;
+      --ink:#1a1a1a;--soft:#6b7790;--mute:#9aa5b4;--line:#e1e6ea;}
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
+body,.container-fluid{font-family:'Inter',sans-serif!important;background:var(--bg)!important;color:var(--ink);}
+.container-fluid{padding:0!important;}
+.portal-hdr{background:linear-gradient(135deg,var(--navy) 0%,var(--navy2) 60%,var(--navy3) 100%);
+            border-bottom:1px solid rgba(255,255,255,.07);position:relative;overflow:hidden;}
+.portal-hdr::after{content:'';position:absolute;bottom:0;left:0;right:0;height:2px;
+                   background:linear-gradient(90deg,var(--green),var(--teal),var(--green));}
+.hdr-inner{max-width:1100px;margin:0 auto;padding:0 24px;height:68px;
+           display:flex;align-items:center;gap:16px;}
+.hdr-logo{height:44px;width:auto;flex-shrink:0;}
+.hdr-div{width:1px;height:32px;background:rgba(255,255,255,.15);margin:0 4px;}
+.hdr-title h1{color:#fff;font-size:13px;font-weight:800;letter-spacing:.05em;line-height:1.2;}
+.hdr-title p{font-size:10px;color:rgba(255,255,255,.45);margin-top:2px;letter-spacing:.06em;}
+.hdr-badge{margin-left:auto;display:flex;align-items:center;gap:10px;flex-shrink:0;}
+.hdr-pill{display:flex;align-items:center;gap:6px;
+          background:rgba(144,204,60,.1);border:1px solid rgba(144,204,60,.25);
+          border-radius:99px;padding:5px 12px;}
+.hdr-dot{width:7px;height:7px;border-radius:50%;background:#90cc3c;
+         animation:pulse 2s ease-in-out infinite;}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.4}}
+.hdr-lbl{font-size:10px;font-weight:700;color:#90cc3c;letter-spacing:.08em;text-transform:uppercase;}
+.hdr-meta{font-size:10px;color:rgba(255,255,255,.4);letter-spacing:.04em;}
+.refresh-btn{background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.2);
+             color:rgba(255,255,255,.75);padding:5px 12px;border-radius:8px;
+             font-size:11px;cursor:pointer;font-family:'Inter',sans-serif;font-weight:600;
+             display:flex;align-items:center;gap:5px;white-space:nowrap;}
+.refresh-btn:hover{background:rgba(255,255,255,.14);}
+.portal-page{max-width:1100px;margin:0 auto;padding:32px 24px 60px;}
+.hero{margin-bottom:28px;}
+.eyebrow{font-size:11px;font-weight:700;color:#0090c4;letter-spacing:.16em;text-transform:uppercase;margin-bottom:8px;}
+.hero h2{font-size:30px;font-weight:900;color:var(--navy);letter-spacing:-.02em;line-height:1.1;}
+.acc{color:var(--green2);font-style:normal;}
+.hero p{font-size:14px;color:var(--soft);margin-top:6px;}
+.rule{width:48px;height:3px;background:var(--green2);border-radius:2px;margin-top:14px;}
+.p-card{background:var(--paper);border-radius:14px;border:1px solid var(--line);
+        box-shadow:0 1px 2px rgba(0,42,58,.04),0 6px 20px rgba(0,42,58,.06);margin-bottom:18px;}
+.search-lbl{font-size:10px;font-weight:700;color:var(--mute);letter-spacing:.14em;text-transform:uppercase;margin-bottom:8px;}
+.selectize-input{border:1.5px solid var(--line)!important;border-radius:10px!important;
+                 font-size:14px!important;padding:10px 14px!important;box-shadow:none!important;}
+.selectize-input.focus{border-color:var(--teal)!important;box-shadow:0 0 0 3px rgba(0,168,204,.12)!important;}
+.res-row{padding:13px 18px;display:flex;align-items:center;justify-content:space-between;
+         cursor:pointer;border-bottom:1px solid var(--line);}
+.res-row:last-child{border-bottom:none;}
+.res-row:hover{background:#f5f9ff;}
+.res-name{font-weight:700;font-size:13px;}
+.res-sub{font-size:11px;color:var(--mute);margin-top:2px;}
+.res-total{font-weight:800;font-size:15px;color:var(--red);text-align:right;}
+.res-ov{font-size:10px;color:var(--red);margin-top:2px;}
+.soa-bar{background:linear-gradient(135deg,var(--navy) 0%,var(--navy2) 100%);
+         border-radius:14px 14px 0 0;padding:20px 24px;
+         display:flex;align-items:flex-start;justify-content:space-between;gap:12px;}
+.soa-bar h2{color:#fff;font-size:18px;font-weight:800;}
+.soa-meta{display:flex;gap:8px;margin-top:6px;flex-wrap:wrap;font-size:11px;color:rgba(255,255,255,.6);}
+.soa-sep{color:rgba(255,255,255,.3);}
+.code-pill{background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.2);
+           border-radius:6px;padding:3px 10px;color:rgba(255,255,255,.7);font-size:11px;font-weight:600;}
+.back-btn{background:none;border:1px solid rgba(255,255,255,.3);color:rgba(255,255,255,.8);
+          padding:6px 14px;border-radius:8px;font-size:12px;cursor:pointer;font-family:'Inter',sans-serif;}
+.back-btn:hover{background:rgba(255,255,255,.1);}
+.sum-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:16px;}
+.s-card{background:var(--paper);border-radius:12px;border:1px solid var(--line);padding:16px 18px;}
+.s-lbl{font-size:10px;font-weight:700;color:var(--mute);letter-spacing:.12em;text-transform:uppercase;
+       margin-bottom:6px;display:flex;align-items:center;gap:6px;}
+.s-dot{width:8px;height:8px;border-radius:50%;background:var(--red);flex-shrink:0;}
+.s-amt{font-size:22px;font-weight:900;color:var(--ink);}
+.s-card.red .s-amt{color:var(--red);}
+.sect-lbl{font-size:10px;font-weight:700;color:var(--mute);
+          letter-spacing:.12em;text-transform:uppercase;margin-bottom:6px;}
+.aging-bar{height:10px;border-radius:5px;display:flex;overflow:hidden;margin:10px 0 14px;}
+.age-grid{display:grid;grid-template-columns:repeat(6,1fr);gap:8px;margin-bottom:20px;}
+.age-col{border-radius:8px;padding:10px;}
+.age-lbl{font-size:9px;font-weight:700;color:var(--mute);letter-spacing:.1em;text-transform:uppercase;}
+.age-val{font-size:13px;font-weight:800;margin-top:4px;}
+.tbl-wrap{overflow-x:auto;}
+table.inv-tbl{width:100%;border-collapse:collapse;font-size:12px;}
+table.inv-tbl thead tr{background:var(--navy);color:#fff;}
+table.inv-tbl th{padding:8px 12px;text-align:left;font-weight:600;font-size:11px;letter-spacing:.04em;white-space:nowrap;}
+table.inv-tbl td{padding:8px 12px;border-bottom:1px solid var(--line);vertical-align:middle;}
+table.inv-tbl tbody tr:hover{background:#f8fafc;}
+table.inv-tbl .num{text-align:right;font-variant-numeric:tabular-nums;}
+table.inv-tbl tfoot td{background:#1a1a1a;color:#fff;padding:9px 12px;font-weight:800;}
+.badge{display:inline-block;padding:2px 8px;border-radius:99px;font-size:10px;font-weight:700;
+       text-transform:uppercase;letter-spacing:.06em;white-space:nowrap;}
+.b-curr{background:#ebf7e0;color:#5a8a1c;}
+.b-past{background:#fff6da;color:#b07800;}
+.b-over{background:#fff0e0;color:#c05000;}
+.b-urg{background:#ffe0d0;color:#c03000;}
+.b-crit{background:#fbe7e2;color:#c0392b;}
+.email-btn{background:var(--teal);color:#fff;border:none;padding:7px 16px;border-radius:8px;
+           font-size:12px;cursor:pointer;font-family:'Inter',sans-serif;font-weight:600;}
+.email-btn:hover{background:#0090c4;}
+.db-err{background:#fbe7e2;border:1px solid #f0c4c4;color:#b43a3a;
+        padding:14px 18px;border-radius:10px;font-weight:600;font-size:13px;margin-bottom:16px;}
+"
+
+# ── UI ────────────────────────────────────────────────────────
+ui <- fluidPage(
+    useShinyjs(),
+    tags$head(tags$style(HTML(portal_css))),
+    
+    div(class = "portal-hdr",
+        div(class = "hdr-inner",
+            tags$img(src = "https://smartonboarding.vienovo.ph/assets/Vienovo%20Logo_1760081561674-C2_Z-8a1.png",
+                     class = "hdr-logo", alt = "Vienovo"),
+            div(class = "hdr-div"),
+            div(class = "hdr-title",
+                tags$h1("AR STATEMENT AUTOMATED PORTAL"),
+                tags$p("Customer SOA · Aging Analysis · Collection Email")),
+            div(class = "hdr-badge",
+                div(class = "hdr-pill",
+                    div(class = "hdr-dot"),
+                    span(class = "hdr-lbl", "LIVE SAP"),
+                    textOutput("hdr_count", inline = TRUE)),
+                textOutput("hdr_refresh", inline = TRUE) |>
+                    tagAppendAttributes(class = "hdr-meta"),
+                tags$button(
+                    HTML('<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg> Refresh'),
+                    class = "refresh-btn",
+                    onclick = "Shiny.setInputValue('force_refresh', Math.random(), {priority:'event'})")
+            )
+        )
+    ),
+    
+    div(class = "portal-page",
+        uiOutput("db_err_ui"),
+        
+        shinyjs::hidden(div(id = "panel_search",
+                            div(class = "hero",
+                                div(class = "eyebrow", "ACCOUNTS RECEIVABLE · ",
+                                    textOutput("today_date", inline = TRUE)),
+                                tags$h2(HTML('AR Statement<em class="acc">.</em>')),
+                                tags$p("Search a customer to view open invoices, aging analysis, and send a collection email."),
+                                div(class = "rule")),
+                            div(class = "p-card", style = "padding:20px 22px",
+                                div(class = "search-lbl", "SEARCH CUSTOMER"),
+                                selectizeInput("company_pick", NULL, choices = NULL,
+                                               options = list(placeholder = "Type company name or code…",
+                                                              searchField = c("label","value"),
+                                                              maxOptions  = 40))),
+                            uiOutput("results_ui")
+        )),
+        
+        shinyjs::hidden(div(id = "panel_soa", uiOutput("soa_ui")))
+    )
+)
+
+# ── Server ────────────────────────────────────────────────────
+server <- function(input, output, session) {
+    
+    refresh_trigger <- reactiveVal(0L)
+    ar_data <- reactiveVal(NULL)
+    
+    observe({
+        withProgress(message = "Connecting to SAP…", value = 0.4, {
+            setProgress(0.7, detail = "Loading invoices…")
+            ar_data(.load_ar(force = FALSE))
+        })
+        shinyjs::show("panel_search")
+    })
+    
+    observeEvent(input$force_refresh, {
+        withProgress(message = "Refreshing data from SAP…", value = 0.5, {
+            ar_data(.load_ar(force = TRUE))
+            refresh_trigger(refresh_trigger() + 1L)
+        })
+        showNotification(sprintf("Data refreshed — %d rows loaded.", nrow(ar_data())),
+                         type = "message", duration = 4)
+    })
+    
+    output$db_err_ui <- renderUI({
+        df <- ar_data()
+        if (!is.null(df) && nrow(df) == 0)
+            div(class = "db-err", tags$b("Cannot connect to SAP database."),
+                " Check network or contact IT.")
+    })
+    
+    output$hdr_count <- renderText({
+        df <- ar_data(); refresh_trigger()
+        if (is.null(df) || nrow(df) == 0) return("")
+        paste0(CACHE_META$co_count, " cos · ", CACHE_META$row_count, " inv")
+    })
+    output$hdr_refresh <- renderText({
+        refresh_trigger()
+        t <- CACHE_META$loaded_at
+        if (is.null(t)) "" else paste0("as of ", format(t, "%H:%M:%S"))
+    })
+    output$today_date <- renderText(format(Sys.Date(), "%B %d, %Y"))
+    
+    co_map <- reactive({
+        df <- ar_data(); req(!is.null(df), nrow(df) > 0)
+        sp <- split(df, df$CardCode)
+        result <- lapply(sp, function(rows)
+            list(CardCode = rows$CardCode[1], CardName = trimws(rows$CardName[1]),
+                 Email = rows$Email[1], SlpName = rows$SlpName[1],
+                 Terms = rows$Terms[1], CreditLine = rows$CreditLine[1],
+                 aging = calc_aging(rows), invoices = rows))
+        totals <- vapply(result, function(x) x$aging$total, numeric(1))
+        result[order(-totals)]
+    })
+    
+    observe({
+        cm <- co_map()
+        choices <- setNames(
+            names(cm),
+            vapply(names(cm), function(code) {
+                e <- cm[[code]]
+                sprintf("%s  (%s)  —  PHP %s", e$CardName, code, php(e$aging$total))
+            }, character(1))
+        )
+        updateSelectizeInput(session, "company_pick", choices = choices, server = TRUE)
+    })
+    
+    output$results_ui <- renderUI({
+        entries <- head(co_map(), 20)
+        rows <- lapply(names(entries), function(code) {
+            e <- entries[[code]]; ag <- e$aging
+            div(class = "res-row",
+                onclick = sprintf("Shiny.setInputValue('click_co','%s',{priority:'event'})", code),
+                div(div(class = "res-name", e$CardName),
+                    div(class = "res-sub", code, " · ", e$SlpName, " · ", e$Terms)),
+                div(div(class = "res-total", paste("PHP", php(ag$total))),
+                    if (isTRUE(ag$overdue > 0))
+                        div(class = "res-ov", paste("Overdue: PHP", php(ag$overdue)))))
+        })
+        div(class = "p-card", style = "padding:0", do.call(tagList, rows))
+    })
+    
+    sel_code <- reactiveVal("")
+    
+    observeEvent(input$company_pick, {
+        req(nchar(input$company_pick) > 0)
+        sel_code(input$company_pick)
+        shinyjs::hide("panel_search"); shinyjs::show("panel_soa")
+    }, ignoreInit = TRUE, ignoreNULL = TRUE)
+    
+    observeEvent(input$click_co, {
+        sel_code(input$click_co)
+        shinyjs::hide("panel_search"); shinyjs::show("panel_soa")
+    })
+    
+    observeEvent(input$back_lookup, {
+        sel_code(""); updateSelectizeInput(session, "company_pick", selected = "")
+        shinyjs::hide("panel_soa"); shinyjs::show("panel_search")
+    })
+    
+    output$soa_ui <- renderUI({
+        code <- sel_code(); req(nchar(code) > 0)
+        cm <- co_map(); req(code %in% names(cm))
+        e  <- cm[[code]]; ag <- e$aging; rows <- e$invoices
+        has_email <- !is.na(e$Email) && nzchar(e$Email)
+        
+        segs <- list(list(w = ag$current, col = "#90cc3c"),
+                     list(w = ag$d1,   col = "#ffc72c"),
+                     list(w = ag$d31,  col = "#ff9800"),
+                     list(w = ag$d61,  col = "#ff6600"),
+                     list(w = ag$d91,  col = "#e53935"),
+                     list(w = ag$over, col = "#8b0000"))
+        bar_divs <- if (isTRUE(ag$total > 0)) lapply(segs, function(s) {
+            if (!isTRUE(s$w > 0)) return(NULL)
+            div(style = sprintf("width:%.2f%%;background:%s", s$w / ag$total * 100, s$col))
+        }) else list()
+        
+        age_defs <- list(
+            list(l = "Current",   v = ag$current, col = "#90cc3c", bg = "#f0f8e8"),
+            list(l = "1–30 days", v = ag$d1,      col = "#ffc72c", bg = "#fffbee"),
+            list(l = "31–60",     v = ag$d31,     col = "#ff9800", bg = "#fff8f0"),
+            list(l = "61–90",     v = ag$d61,     col = "#ff6600", bg = "#fff4ee"),
+            list(l = "91–120",    v = ag$d91,     col = "#e53935", bg = "#fef0f0"),
+            list(l = ">120",      v = ag$over,    col = "#8b0000", bg = "#f8eaea"))
+        
+        inv_rows <- lapply(seq_len(nrow(rows)), function(i) {
+            r <- rows[i, ]; days <- r$DaysDue; days_ok <- !is.na(days)
+            bc <- if (!days_ok || days <= 0) "b-curr" else if (days <= 30) "b-past" else
+                if (days <= 60) "b-over" else if (days <= 90) "b-urg" else "b-crit"
+            bl <- if (!days_ok || days <= 0) "Current" else if (days <= 30) "Past Due" else
+                if (days <= 60) "Overdue" else if (days <= 90) "Urgent" else "Critical"
+            dc <- if (days_ok && days > 0) "#e53935" else "#2d7a2d"
+            tags$tr(
+                tags$td(r$DocDate), tags$td(r$DocNum), tags$td(r$NumAtCard),
+                tags$td(r$DocDueDate),
+                tags$td(style = paste0("color:", dc, ";font-weight:600"),
+                        ifelse(days_ok, days, "—")),
+                tags$td(class = "num", php(r$DocTotal)),
+                tags$td(class = "num", php(r$PaidToDate)),
+                tags$td(class = "num", style = "font-weight:700", php(r$BalanceDue)),
+                tags$td(tags$span(class = paste("badge", bc), bl)))
+        })
+        
+        tagList(
+            div(class = "soa-bar",
+                div(tags$h2(e$CardName),
+                    div(class = "soa-meta",
+                        if (has_email) span(e$Email) else NULL,
+                        if (has_email) span(class = "soa-sep", "·") else NULL,
+                        span(e$SlpName), span(class = "soa-sep", "·"), span(e$Terms))),
+                div(style = "display:flex;gap:8px;align-items:center;flex-shrink:0",
+                    span(class = "code-pill", code),
+                    tags$button("← New Lookup", class = "back-btn",
+                                onclick = "Shiny.setInputValue('back_lookup',Math.random())"))),
+            div(class = "sum-grid",
+                div(class = "s-card",
+                    div(class = "s-lbl", "Total Open"),
+                    div(class = "s-amt", paste("PHP", php(ag$total)))),
+                div(class = "s-card red",
+                    div(class = "s-lbl", div(class = "s-dot"), "Overdue"),
+                    div(class = "s-amt", paste("PHP", php(ag$overdue)))),
+                div(class = "s-card",
+                    div(class = "s-lbl", "Not Yet Due"),
+                    div(class = "s-amt", paste("PHP", php(ag$current))))),
+            div(class = "p-card", style = "padding:20px 24px",
+                div(class = "sect-lbl", "AR AGING"),
+                div(class = "aging-bar", do.call(tagList, bar_divs)),
+                div(class = "age-grid",
+                    lapply(age_defs, function(ac)
+                        div(class = "age-col",
+                            style = sprintf("background:%s;border-top:3px solid %s", ac$bg, ac$col),
+                            div(class = "age-lbl", ac$l),
+                            div(class = "age-val", style = paste0("color:", ac$col), php(ac$v))))),
+                div(style = "display:flex;justify-content:flex-end;margin-bottom:16px",
+                    tags$button(
+                        HTML('<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="vertical-align:middle;margin-right:6px"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>Compose Email'),
+                        class = "email-btn",
+                        onclick = sprintf("Shiny.setInputValue('open_email','%s',{priority:'event'})", code))),
+                div(class = "sect-lbl", "OPEN INVOICES"),
+                div(class = "tbl-wrap",
+                    tags$table(class = "inv-tbl",
+                               tags$thead(tags$tr(
+                                   tags$th("Inv Date"), tags$th("SI No."), tags$th("Cust. Ref"),
+                                   tags$th("Due Date"), tags$th("Days OD"),
+                                   tags$th(class = "num", "Debit"), tags$th(class = "num", "Credit"),
+                                   tags$th(class = "num", "Balance"), tags$th("Status"))),
+                               tags$tbody(do.call(tagList, inv_rows)),
+                               tags$tfoot(tags$tr(
+                                   tags$td(colspan = "7", "TOTAL BALANCE DUE"),
+                                   tags$td(class = "num", php(ag$total)), tags$td())))),
+                br(),
+                downloadButton("dl_csv", "Download Statement (CSV)",
+                               class = "btn btn-outline-success w-100"))
+        )
+    })
+    
+    output$dl_csv <- downloadHandler(
+        filename = function() paste0("SOA_", sel_code(), "_", Sys.Date(), ".csv"),
+        content  = function(file) {
+            req(nchar(sel_code()) > 0)
+            write.csv(co_map()[[sel_code()]]$invoices, file, row.names = FALSE)
+        })
+    
+    # ── Compose Email modal — NO GMAIL / APP PWD FIELDS ───────
+    observeEvent(input$open_email, {
+        code <- input$open_email
+        cm   <- co_map(); req(code %in% names(cm))
+        e    <- cm[[code]]; ag <- e$aging; rows <- e$invoices
+        today_s <- format(Sys.Date(), "%B %d, %Y")
+        
+        fixed_note <- sprintf(
+            "Please be informed that as of %s, your account with Vienovo Philippines, Inc. has an outstanding balance of <strong>PHP %s</strong>, of which <strong>PHP %s</strong> is already past due. We kindly request that you arrange settlement at your earliest convenience to avoid any disruption to your credit line.",
+            today_s, php(ag$total), php(ag$overdue))
+        preview_inner <- .build_email_inner(e, ag, rows, today_s, fixed_note)
+        
+        showModal(modalDialog(
+            size  = "xl",
+            title = div(style = "display:flex;align-items:center;gap:10px;",
+                        HTML('<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#00a8cc" stroke-width="2.5"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>'),
+                        span(style = "font-size:15px;font-weight:800;",
+                             paste("Compose Email —", e$CardName))),
+            div(style = "border:1.5px solid #e1e6ea;border-radius:10px;overflow:hidden;margin-bottom:14px;",
+                # FROM
+                div(style = "display:flex;align-items:center;padding:10px 14px;background:#f8fafc;border-bottom:1px solid #e1e6ea;",
+                    span(style = "width:70px;font-size:11px;font-weight:700;color:#9aa5b4;letter-spacing:.06em;flex-shrink:0;", "FROM"),
+                    span(style = "font-size:13px;color:#6b7790;",
+                         if (nzchar(SMTP_FROM)) SMTP_FROM else "collection@vienovo.ph")),
+                # TO
+                div(style = "display:flex;align-items:flex-start;border-bottom:1px solid #e1e6ea;",
+                    span(style = "width:70px;padding-left:14px;padding-top:12px;font-size:11px;font-weight:700;color:#9aa5b4;letter-spacing:.06em;flex-shrink:0;", "TO"),
+                    div(style = "flex:1;",
+                        tags$input(id = "ns_email_to", type = "email",
+                                   value = if (!is.na(e$Email) && nzchar(e$Email)) e$Email else "",
+                                   style = "width:100%;border:none;outline:none;padding:10px 14px;font-size:13px;font-family:Arial,sans-serif;background:transparent;"),
+                        tags$span(id = "ns_to_err",
+                                  style = "display:none;color:#e53935;font-size:11px;padding:2px 14px 8px;font-weight:600;"))),
+                # CC
+                div(style = "display:flex;align-items:center;border-bottom:1px solid #e1e6ea;",
+                    span(style = "width:70px;padding-left:14px;font-size:11px;font-weight:700;color:#9aa5b4;letter-spacing:.06em;flex-shrink:0;", "CC"),
+                    div(style = "flex:1;",
+                        tags$input(id = "ns_email_cc", type = "email", value = "",
+                                   placeholder = "(optional)",
+                                   style = "width:100%;border:none;outline:none;padding:10px 14px;font-size:13px;font-family:Arial,sans-serif;background:transparent;color:#555;"))),
+                # SUBJECT
+                div(style = "display:flex;align-items:center;",
+                    span(style = "width:70px;padding-left:14px;font-size:11px;font-weight:700;color:#9aa5b4;letter-spacing:.06em;flex-shrink:0;", "SUBJECT"),
+                    div(style = "flex:1;",
+                        tags$input(id = "ns_email_subj", type = "text",
+                                   value = sprintf("Statement of Account — %s (%s)", e$CardName, today_s),
+                                   style = "width:100%;border:none;outline:none;padding:10px 14px;font-size:13px;font-family:Arial,sans-serif;background:transparent;font-weight:600;")))
+            ),
+            div(style = "font-size:10px;font-weight:700;color:#9aa5b4;letter-spacing:.12em;text-transform:uppercase;margin-bottom:8px;",
+                "EMAIL PREVIEW"),
+            div(style = "border:1px solid #e1e6ea;border-radius:10px;overflow-y:auto;max-height:440px;padding:20px;background:#f8fafc;",
+                HTML(preview_inner)),
+            tags$script(HTML("
+                function arIsEmail(v){ return /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(v.trim()); }
+                function arCheckTo(){
+                    var v = $('#ns_email_to').val().trim();
+                    var err = $('#ns_to_err');
+                    if(!v){ err.text('Email address is required.').css('display','block');
+                            $('#ar_send_btn').prop('disabled',true).css('opacity','0.5'); return false; }
+                    if(!arIsEmail(v)){ err.text('Invalid email format.').css('display','block');
+                            $('#ar_send_btn').prop('disabled',true).css('opacity','0.5'); return false; }
+                    err.hide();
+                    $('#ar_send_btn').prop('disabled',false).css('opacity','1');
+                    return true;
+                }
+                $(document).off('input.armail blur.armail','#ns_email_to')
+                           .on('input.armail blur.armail','#ns_email_to', arCheckTo);
+                setTimeout(arCheckTo, 0);
+                $('#ar_send_btn').off('click.armail').on('click.armail', function(){
+                    if(!arCheckTo()) return false;
+                    Shiny.setInputValue('ar_send_payload', {
+                        to:   $('#ns_email_to').val(),
+                        cc:   $('#ns_email_cc').val(),
+                        subj: $('#ns_email_subj').val(),
+                        ts:   Date.now()
+                    }, {priority:'event'});
+                });
+            ")),
+            footer = tagList(
+                modalButton("Cancel"),
+                tags$button(
+                    id    = "ar_send_btn",
+                    HTML('<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="vertical-align:middle;margin-right:6px"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>Send Email'),
+                    style = "background:#003e52;color:#fff;border:none;border-radius:8px;padding:8px 20px;font-weight:700;font-size:13px;cursor:pointer;font-family:'Inter',sans-serif;")
+            ),
+            easyClose = TRUE
+        ))
+    })
+    
+    # ── Send handler — uses env vars only ─────────────────────
+    observeEvent(input$ar_send_payload, {
+        payload <- input$ar_send_payload
+        to      <- trimws(payload$to   %||% "")
+        cc      <- trimws(payload$cc   %||% "")
+        subj    <- trimws(payload$subj %||% "")
+        code    <- sel_code()
+        removeModal()
+        
+        if (!nzchar(to)) {
+            showNotification("No recipient email address.", type = "warning", duration = 5)
+            return()
+        }
+        to_list  <- trimws(strsplit(to, "[,;]")[[1]]); to_list <- to_list[nzchar(to_list)]
+        email_rx <- "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+        bad_to   <- to_list[!grepl(email_rx, to_list, perl = TRUE)]
+        if (length(bad_to) > 0) {
+            showNotification(paste("Invalid email:", paste(bad_to, collapse = ", ")),
+                             type = "error", duration = 8); return()
+        }
+        if (!nzchar(SMTP_USER) || !nzchar(SMTP_PASS)) {
+            showNotification(
+                ui = tagList(tags$b("SMTP credentials not configured."), tags$br(),
+                             tags$span(style = "font-size:12px;",
+                                       "Set environment variables SMTP_USER and SMTP_PASS before sending.")),
+                type = "warning", duration = 10); return()
+        }
+        
+        withProgress(message = "Sending collection email…", value = 0.3, {
+            tryCatch({
+                if (!requireNamespace("mailR", quietly = TRUE))
+                    stop("Package 'mailR' is not installed. Run install.packages('mailR').")
+                
+                setProgress(0.5, detail = "Building body…")
+                cm <- co_map(); req(code %in% names(cm))
+                e  <- cm[[code]]; ag <- e$aging; rows <- e$invoices
+                today_s <- format(Sys.Date(), "%B %d, %Y")
+                if (!nzchar(subj))
+                    subj <- sprintf("Statement of Account — %s (%s)", e$CardName, today_s)
+                
+                note <- sprintf(
+                    "Please be informed that as of %s, your account with Vienovo Philippines, Inc. has an outstanding balance of <strong>PHP %s</strong>, of which <strong>PHP %s</strong> is already past due. We kindly request that you arrange settlement at your earliest convenience to avoid any disruption to your credit line.",
+                    today_s, php(ag$total), php(ag$overdue))
+                inner     <- .build_email_inner(e, ag, rows, today_s, note)
+                html_body <- sprintf('<!DOCTYPE html><html><body style="background:#f0f2f5;padding:20px 0;">%s</body></html>', inner)
+                
+                cc_list <- if (nzchar(cc)) trimws(strsplit(cc, "[,;]")[[1]]) else character(0)
+                cc_list <- cc_list[nzchar(cc_list)]
+                
+                setProgress(0.8, detail = "Sending…")
+                mail_args <- list(
+                    from = SMTP_FROM, to = to_list, subject = subj,
+                    body = html_body, html = TRUE,
+                    bcc  = "collection@vienovo.ph",
+                    smtp = list(host.name = "smtp.gmail.com", port = 587,
+                                user.name = SMTP_USER, passwd = SMTP_PASS, tls = TRUE),
+                    authenticate = TRUE)
+                if (length(cc_list) > 0) mail_args$cc <- cc_list
+                do.call(mailR::send.mail, mail_args)
+                
+                setProgress(1, detail = "Done.")
+                .log(sprintf("EMAIL SENT  to=%s  code=%s",
+                             paste(to_list, collapse = ","), code))
+                showNotification(
+                    ui = tagList(tags$b("✓ Email Sent"), tags$br(),
+                                 tags$span(style = "font-size:12px;",
+                                           paste("Recipient:", paste(to_list, collapse = ", ")))),
+                    type = "message", duration = 6)
+            }, error = function(err) {
+                .log("EMAIL FAILED: ", conditionMessage(err))
+                showNotification(
+                    ui = tagList(tags$b("✗ Email Failed"), tags$br(),
+                                 tags$span(style = "font-size:12px;", conditionMessage(err))),
+                    type = "error", duration = 12)
+            })
+        })
+    })
+}
+
+shinyApp(ui, server)
